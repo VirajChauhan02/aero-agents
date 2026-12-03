@@ -307,12 +307,116 @@ async function loadAnalysisData(params = {}, force = false) {
     renderAgentPanels(data);
     renderAllCharts();
     if (window.checkCurrentCityML) window.checkCurrentCityML();
+    // Some cloud hosts rate-limit server-side Open-Meteo weather requests.
+    // Load only missing weather fields directly in the user's browser so the
+    // CPCB/AQI API response remains fast and live predictions stay available.
+    fillMissingWeatherFromBrowser(data);
 
   } catch (err) {
     console.error('Data loading error:', err);
     showError(`Failed to load AQI and weather data: ${err.message}`);
   } finally {
     showLoading(false);
+  }
+}
+
+async function fillMissingWeatherFromBrowser(data) {
+  const location = data?.meta?.location || {};
+  const lat = Number(location.lat);
+  const lon = Number(location.lon);
+  const chemistry = data?.chemistryData;
+  const current = chemistry?.current;
+  const met = current?.meteorology;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !met) return;
+  if (Number.isFinite(met.surfaceTemperatureC) && (chemistry.dailyWeather || []).length >= 7) return;
+
+  const url = new URL('https://api.open-meteo.com/v1/forecast');
+  url.search = new URLSearchParams({
+    latitude: String(lat), longitude: String(lon), timezone: 'auto', wind_speed_unit: 'kmh', forecast_days: '7',
+    current: 'temperature_2m,relative_humidity_2m,precipitation,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code',
+    daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max',
+  }).toString();
+  const decode = code => {
+    if (code === 0) return ['Clear Sky', '☀️'];
+    if (code === 1 || code === 2) return ['Partly Cloudy', '⛅'];
+    if (code === 3) return ['Cloudy', '☁️'];
+    if (code === 45 || code === 48) return ['Hazy / Foggy', '🌫️'];
+    if ([51, 53, 55].includes(code)) return ['Light Rain', '🌦️'];
+    if ([61, 63, 65, 80, 81, 82].includes(code)) return ['Rain Showers', '🌧️'];
+    if ([71, 73, 75].includes(code)) return ['Snow', '❄️'];
+    if ([95, 96, 99].includes(code)) return ['Thunderstorm', '⛈️'];
+    return ['Fair Weather', '🌤️'];
+  };
+
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw new Error(`Open-Meteo weather HTTP ${response.status}`);
+    const wx = await response.json();
+    if (currentTelemetry !== data) return;
+    const now = wx.current || {};
+    const currentCode = now.weather_code;
+    const [condition, icon] = decode(currentCode);
+    const assignIfPresent = (key, value) => { if (value != null && Number.isFinite(Number(value))) met[key] = Number(value); };
+    assignIfPresent('surfaceTemperatureC', now.temperature_2m);
+    assignIfPresent('relativeHumidityPercent', now.relative_humidity_2m);
+    assignIfPresent('windSpeedMs', now.wind_speed_10m == null ? null : Number(now.wind_speed_10m) / 3.6);
+    assignIfPresent('windDirectionDeg', now.wind_direction_10m);
+    assignIfPresent('surfacePressureHpa', now.surface_pressure);
+    assignIfPresent('precipitationMm', now.precipitation);
+    assignIfPresent('cloudCoverPercent', now.cloud_cover);
+    if (currentCode != null) {
+      met.weatherCondition = condition;
+      met.weatherIcon = icon;
+    }
+    const daily = wx.daily || {};
+    const dates = daily.time || [];
+    if (dates.length) {
+      chemistry.dailyWeather = dates.map((date, i) => {
+        const [weatherCondition, weatherIcon] = decode(daily.weather_code?.[i]);
+        return {
+          date, weatherCode: daily.weather_code?.[i] ?? null,
+          tempMax: daily.temperature_2m_max?.[i] ?? null,
+          tempMin: daily.temperature_2m_min?.[i] ?? null,
+          rainProb: daily.precipitation_probability_max?.[i] ?? null,
+          precipitationMm: daily.precipitation_sum?.[i] ?? null,
+          windMax: daily.wind_speed_10m_max?.[i] == null ? null : Number((daily.wind_speed_10m_max[i] / 3.6).toFixed(1)),
+          weatherCondition, weatherIcon,
+        };
+      });
+      const predictions = data.predictionsData;
+      if (predictions) {
+        const previousByDate = new Map((predictions.dailySummary || []).map(day => [String(day.dateIso || day.date || '').slice(0, 10), day]));
+        const rowsByDate = new Map();
+        (predictions.hourlyTrajectory || []).forEach(row => {
+          const date = String(row.date || row.timestamp || '').slice(0, 10);
+          if (!rowsByDate.has(date)) rowsByDate.set(date, []);
+          rowsByDate.get(date).push(row);
+        });
+        predictions.dailySummary = chemistry.dailyWeather.map((day, index) => {
+          const previous = previousByDate.get(day.date);
+          if (previous) return { ...previous, tempMax: day.tempMax, tempMin: day.tempMin, rainProb: day.rainProb, weatherCondition: day.weatherCondition, weatherIcon: day.weatherIcon, maxWindSpeedMs: day.windMax, totalPrecipitationMm: day.precipitationMm };
+          const rows = rowsByDate.get(day.date) || [];
+          const values = rows.map(row => Number(row.predictedAqi)).filter(Number.isFinite);
+          const avgAqi = values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length) : null;
+          return {
+            dayIndex: index + 1, dateIso: `${day.date}T12:00:00Z`, dateStr: day.date,
+            avgAqi, aqiCategory: avgAqi == null ? 'AQI unavailable' : 'Provider forecast',
+            categoryClass: 'unavailable', tempMax: day.tempMax, tempMin: day.tempMin,
+            rainProb: day.rainProb, weatherCondition: day.weatherCondition, weatherIcon: day.weatherIcon,
+            maxWindSpeedMs: day.windMax, totalPrecipitationMm: day.precipitationMm,
+            avgHumidityPercent: null, healthTip: 'Weather from Open-Meteo; AQI forecast remains provided by the configured AQI source.',
+          };
+        });
+        predictions.forecastCoverage ||= {};
+        predictions.forecastCoverage.weatherDays = chemistry.dailyWeather.length;
+      }
+    }
+    data.chemistryData.timezone = wx.timezone || data.chemistryData.timezone;
+    updateHeroRibbon(data);
+    updateModelAndValidation(data);
+    renderAllCharts();
+  } catch (error) {
+    console.warn('Browser Open-Meteo weather fallback unavailable:', error.message);
   }
 }
 

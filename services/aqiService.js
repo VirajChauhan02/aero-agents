@@ -9,7 +9,7 @@ async function fetchWithRetry(url, attempts = 3) {
     try {
       lastResponse = await fetch(url, {
         headers: { 'User-Agent': 'AirQualityWeather/1.0' },
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(10000),
       });
       if (lastResponse.ok || (lastResponse.status < 500 && lastResponse.status !== 429)) return lastResponse;
       lastError = new Error(`HTTP ${lastResponse.status}`);
@@ -43,11 +43,11 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
 
   try {
     const [aqiRes, wxRes] = await Promise.all([
-      fetchWithRetry(aqiUrl).catch(error => {
+      fetchWithRetry(aqiUrl, 2).catch(error => {
         console.warn(`Open-Meteo air-quality request failed: ${error.message}`);
         return null;
       }),
-      fetchWithRetry(weatherUrl).catch(error => {
+      fetchWithRetry(weatherUrl, 2).catch(error => {
         console.warn(`Open-Meteo detailed weather request failed: ${error.message}`);
         return null;
       })
