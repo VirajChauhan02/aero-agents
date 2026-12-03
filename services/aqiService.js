@@ -37,29 +37,31 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
   // Open-Meteo Air Quality URL (Full 7-day hourly forecast)
   const aqiUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${roundLat}&longitude=${roundLon}&timezone=UTC&past_days=8&forecast_days=7&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,aerosol_optical_depth,dust,us_aqi,european_aqi&hourly=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,aerosol_optical_depth,us_aqi`;
 
-  // Open-Meteo Weather URL (Full 7-day hourly & daily weather forecast)
-  // A single local-time weather request supplies current, hourly and daily
-  // values. Separate detailed + compact calls were triggering Open-Meteo 429s
-  // on the shared Render egress IP and left the dashboard with empty weather.
-  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&past_days=8&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,shortwave_radiation,surface_pressure,wind_speed_10m,wind_direction_10m,boundary_layer_height,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,boundary_layer_height,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover,shortwave_radiation&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
+  // Current conditions + a 7-day outlook are sufficient for the live cards.
+  // Keep this request compact so provider throttling does not stall the UI.
+  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
 
   try {
     const [aqiRes, wxRes] = await Promise.all([
-      fetchWithRetry(aqiUrl),
+      fetchWithRetry(aqiUrl).catch(error => {
+        console.warn(`Open-Meteo air-quality request failed: ${error.message}`);
+        return null;
+      }),
       fetchWithRetry(weatherUrl).catch(error => {
         console.warn(`Open-Meteo detailed weather request failed: ${error.message}`);
         return null;
       })
     ]);
 
-    if (!aqiRes.ok) throw new Error(`AQI API HTTP ${aqiRes.status}`);
-    const aqiData = await aqiRes.json();
+    const aqiData = aqiRes?.ok
+      ? await aqiRes.json()
+      : { current: { time: new Date().toISOString() }, hourly: {} };
 
     let wxData = null;
     if (wxRes.ok) {
       wxData = await wxRes.json();
-    } else {
-      console.warn(`Open-Meteo detailed weather request returned HTTP ${wxRes.status}`);
+    } else if (wxRes) {
+      console.warn(`Open-Meteo weather request returned HTTP ${wxRes.status}`);
     }
 
     const processed = processAtmosphericData(aqiData, wxData, wxData);
