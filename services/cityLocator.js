@@ -148,8 +148,33 @@ export async function searchLocations(query, limit = 10) {
   const params = new URLSearchParams({ name: searchName, count: '10', language: 'en', format: 'json' });
   if (countryCode) params.set('countryCode', countryCode);
   else if (qualifier) params.set('name', `${searchName}, ${parts[1]}`);
-  const url = `https://geocoding-api.open-meteo.com/v1/search?${params}`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'AirQualityWeatherResearch/1.0' } });
+  let url = `https://geocoding-api.open-meteo.com/v1/search?${params}`;
+
+  const headers = {
+    'User-Agent': 'AirQualityWeatherResearch/1.0'
+  };
+
+  const proxyBase = process.env.OPEN_METEO_PROXY_URL?.trim();
+  const proxyToken = process.env.OPEN_METEO_PROXY_TOKEN?.trim();
+
+  if (proxyBase && proxyToken) {
+    const proxy = new URL(proxyBase);
+
+    if (proxy.protocol !== 'https:') {
+      throw new Error('Open-Meteo proxy requires HTTPS');
+    }
+
+    proxy.pathname = '/geocoding';
+    proxy.search = params.toString();
+
+    url = proxy.toString();
+    headers.Authorization = `Bearer ${proxyToken}`;
+  }
+
+  const res = await fetch(url, {
+    headers,
+    signal: AbortSignal.timeout(35000)
+  });
   if (!res.ok) throw new Error(`Location search failed (HTTP ${res.status}).`);
   const data = await res.json();
   const results = (data.results || []).sort((a, b) =>
