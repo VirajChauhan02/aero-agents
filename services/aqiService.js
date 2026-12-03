@@ -2,6 +2,26 @@
 // Fetches AQI history/forecast and meteorology from Open-Meteo without synthetic fallbacks
 import { calculateMedian, classifyIndianSearchMode, fetchIndiaCpcbStations, selectCpcbAqi } from './indiaAqiService.js';
 
+async function fetchWithRetry(url, attempts = 3) {
+  let lastResponse;
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      lastResponse = await fetch(url, {
+        headers: { 'User-Agent': 'AirQualityWeather/1.0' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (lastResponse.ok || (lastResponse.status < 500 && lastResponse.status !== 429)) return lastResponse;
+      lastError = new Error(`HTTP ${lastResponse.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt + 1 < attempts) await new Promise(resolve => setTimeout(resolve, 500 * (2 ** attempt)));
+  }
+  if (lastResponse) return lastResponse;
+  throw lastError || new Error('Request failed');
+}
+
 export async function fetchAtmosphericChemistry(lat, lon, country = '', selectionContext = {}) {
   const roundLat = Math.round(lat * 10000) / 10000;
   const roundLon = Math.round(lon * 10000) / 10000;
@@ -17,9 +37,12 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
 
   try {
     const [aqiRes, wxRes, localRes] = await Promise.all([
-      fetch(aqiUrl, { headers: { 'User-Agent': 'AirQualityWeather/1.0' } }),
-      fetch(weatherUrl, { headers: { 'User-Agent': 'AirQualityWeather/1.0' } }),
-      fetch(localDailyUrl, { headers: { 'User-Agent': 'AirQualityWeather/1.0' } }).catch(() => null)
+      fetchWithRetry(aqiUrl),
+      fetchWithRetry(weatherUrl).catch(error => {
+        console.warn(`Open-Meteo detailed weather request failed: ${error.message}`);
+        return null;
+      }),
+      fetchWithRetry(localDailyUrl, 2).catch(() => null)
     ]);
 
     if (!aqiRes.ok) throw new Error(`AQI API HTTP ${aqiRes.status}`);
@@ -28,10 +51,21 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
     let wxData = null;
     if (wxRes.ok) {
       wxData = await wxRes.json();
+    } else {
+      console.warn(`Open-Meteo detailed weather request returned HTTP ${wxRes.status}`);
     }
 
     let localDaily = null;
     if (localRes && localRes.ok) localDaily = await localRes.json();
+    // The compact weather request still gives current temperature and a daily
+    // outlook if the larger hourly request is rate limited or temporarily down.
+    if (!wxData && localDaily) {
+      wxData = {
+        current: { temperature_2m: localDaily.current?.temperature_2m ?? null },
+        hourly: {},
+        daily: localDaily.daily || {},
+      };
+    }
     const processed = processAtmosphericData(aqiData, wxData, localDaily);
     // Prefer a valid fresh CPCB station overall AQI for the live India headline.
     // Keep the Open-Meteo calculation separately as a fallback/model estimate.
@@ -146,13 +180,27 @@ export function decodeWeatherCode(code) {
 function processAtmosphericData(aqi, wx, localDaily = null) {
   const cur = aqi.current || {};
   const curWx = (wx && wx.current) || {};
+  const hourlyTime = aqi.hourly?.time || [];
+  const currentTimestamp = Date.parse(cur.time || new Date().toISOString());
+  const currentPollutant = name => {
+    if (Number.isFinite(Number(cur[name])) && cur[name] != null) return Number(cur[name]);
+    const values = aqi.hourly?.[name] || [];
+    for (let index = Math.min(hourlyTime.length, values.length) - 1; index >= 0; index--) {
+      if (Date.parse(hourlyTime[index]) <= currentTimestamp && Number.isFinite(Number(values[index])) && values[index] != null) {
+        return Number(values[index]);
+      }
+    }
+    return null;
+  };
 
-  if ((cur.pm2_5 == null && cur.pm10 == null) || !wx || curWx.temperature_2m == null) {
-    throw new Error('Open-Meteo returned incomplete current AQI or weather data.');
+  const rawPm25 = currentPollutant('pm2_5');
+  const rawPm10 = currentPollutant('pm10');
+  if (rawPm25 == null && rawPm10 == null && !cur.time) {
+    throw new Error('Open-Meteo returned no usable current or hourly AQI data.');
   }
 
-  const pm25 = cur.pm2_5 != null ? Math.round(cur.pm2_5 * 10) / 10 : null;
-  const pm10 = cur.pm10 != null ? Math.round(cur.pm10 * 10) / 10 : null;
+  const pm25 = rawPm25 != null ? Math.round(rawPm25 * 10) / 10 : null;
+  const pm10 = rawPm10 != null ? Math.round(rawPm10 * 10) / 10 : null;
   const no2 = cur.nitrogen_dioxide != null ? Math.round(cur.nitrogen_dioxide * 10) / 10 : null;
   const so2 = cur.sulphur_dioxide != null ? Math.round(cur.sulphur_dioxide * 10) / 10 : null;
   const co = cur.carbon_monoxide != null ? Math.round(cur.carbon_monoxide * 10) / 10 : null;
@@ -162,12 +210,12 @@ function processAtmosphericData(aqi, wx, localDaily = null) {
 
   // Current weather values from the Open-Meteo forecast API
   const boundaryLayerHgt = curWx.boundary_layer_height != null ? Math.round(curWx.boundary_layer_height) : null;
-  const temp2m = Math.round(curWx.temperature_2m * 10) / 10;
+  const temp2m = curWx.temperature_2m != null ? Math.round(curWx.temperature_2m * 10) / 10 : null;
   const rh2m = curWx.relative_humidity_2m != null ? Math.round(curWx.relative_humidity_2m) : null;
   const wind10m = curWx.wind_speed_10m != null ? Math.round(curWx.wind_speed_10m / 3.6 * 10) / 10 : null;
   const pressureHpa = curWx.surface_pressure != null ? Math.round(curWx.surface_pressure) : null;
-  const weatherCode = curWx.weather_code !== undefined ? curWx.weather_code : 0;
-  const weatherDesc = decodeWeatherCode(weatherCode);
+  const weatherCode = curWx.weather_code ?? null;
+  const weatherDesc = weatherCode == null ? { label: 'Unavailable', icon: '🌤️' } : decodeWeatherCode(weatherCode);
 
   // EPA & Indian CPCB AQI Computations
   const epaSubIndices = calculateEpaSubIndices({ pm25, pm10, no2, so2, co, o3 });
@@ -189,7 +237,6 @@ function processAtmosphericData(aqi, wx, localDaily = null) {
   };
 
   // Hourly Series for model feeding (Full 7 days / 168 hours)
-  const hourlyTime = (aqi.hourly && aqi.hourly.time) || [];
   const hourlyPm25 = (aqi.hourly && aqi.hourly.pm2_5) || [];
   const hourlyPm10 = (aqi.hourly && aqi.hourly.pm10) || [];
   const hourlyUsAqi = (aqi.hourly && aqi.hourly.us_aqi) || [];
