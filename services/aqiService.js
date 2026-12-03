@@ -53,14 +53,24 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
       })
     ]);
 
-    const aqiData = aqiRes?.ok
-      ? await aqiRes.json()
-      : { current: { time: new Date().toISOString() }, hourly: {} };
+    const [aqiDataResult, wxDataResult] = await Promise.all([
+      aqiRes?.ok
+        ? aqiRes.json().catch(error => {
+          console.warn(`Open-Meteo air-quality response body failed: ${error.message}`);
+          return null;
+        })
+        : Promise.resolve(null),
+      wxRes?.ok
+        ? wxRes.json().catch(error => {
+          console.warn(`Open-Meteo weather response body failed: ${error.message}`);
+          return null;
+        })
+        : Promise.resolve(null),
+    ]);
+    const aqiData = aqiDataResult || { current: { time: new Date().toISOString() }, hourly: {} };
+    const wxData = wxDataResult;
 
-    let wxData = null;
-    if (wxRes.ok) {
-      wxData = await wxRes.json();
-    } else if (wxRes) {
+    if (!wxRes?.ok && wxRes) {
       console.warn(`Open-Meteo weather request returned HTTP ${wxRes.status}`);
     }
 
