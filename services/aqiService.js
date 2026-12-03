@@ -57,14 +57,17 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
 
     let localDaily = null;
     if (localRes && localRes.ok) localDaily = await localRes.json();
-    // The compact weather request still gives current temperature and a daily
-    // outlook if the larger hourly request is rate limited or temporarily down.
-    if (!wxData && localDaily) {
-      wxData = {
-        current: { temperature_2m: localDaily.current?.temperature_2m ?? null },
-        hourly: {},
-        daily: localDaily.daily || {},
-      };
+    // Merge the compact response even when the hourly response is only partial.
+    // Open-Meteo can return a successful response with selected current fields
+    // missing; keep those fields and the local-day forecast when available.
+    if (localDaily) {
+      wxData ||= { current: {}, hourly: {}, daily: {} };
+      wxData.current ||= {};
+      for (const [key, value] of Object.entries(localDaily.current || {})) {
+        if (wxData.current[key] == null && value != null) wxData.current[key] = value;
+      }
+      wxData.hourly ||= {};
+      if (!wxData.daily?.time?.length && localDaily.daily?.time?.length) wxData.daily = localDaily.daily;
     }
     const processed = processAtmosphericData(aqiData, wxData, localDaily);
     // Prefer a valid fresh CPCB station overall AQI for the live India headline.
