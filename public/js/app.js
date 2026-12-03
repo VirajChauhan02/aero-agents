@@ -311,6 +311,7 @@ async function loadAnalysisData(params = {}, force = false) {
     // Load only missing weather fields directly in the user's browser so the
     // CPCB/AQI API response remains fast and live predictions stay available.
     fillMissingWeatherFromBrowser(data);
+    fillMissingAirQualityFromBrowser(data);
 
   } catch (err) {
     console.error('Data loading error:', err);
@@ -417,6 +418,113 @@ async function fillMissingWeatherFromBrowser(data) {
     renderAllCharts();
   } catch (error) {
     console.warn('Browser Open-Meteo weather fallback unavailable:', error.message);
+  }
+}
+
+async function fillMissingAirQualityFromBrowser(data) {
+  const location = data?.meta?.location || {};
+  const lat = Number(location.lat);
+  const lon = Number(location.lon);
+  const current = data?.chemistryData?.current;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !current?.pollutants) return;
+
+  const url = new URL('https://air-quality-api.open-meteo.com/v1/air-quality');
+  url.search = new URLSearchParams({
+    latitude: String(lat), longitude: String(lon), timezone: 'auto', forecast_days: '7',
+    current: 'pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,aerosol_optical_depth,dust,us_aqi',
+    hourly: 'pm10,pm2_5,us_aqi',
+  }).toString();
+
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`Open-Meteo air-quality HTTP ${response.status}`);
+    const air = await response.json();
+    if (currentTelemetry !== data) return;
+
+    const now = air.current || {};
+    const fields = [['pm25', 'pm2_5', 15], ['pm10', 'pm10', 45], ['no2', 'nitrogen_dioxide', 25],
+      ['so2', 'sulphur_dioxide', 40], ['co', 'carbon_monoxide', 4000], ['o3', 'ozone', 100]];
+    fields.forEach(([key, field, limit]) => {
+      const value = Number(now[field]);
+      if (!Number.isFinite(value)) return;
+      const pollutant = current.pollutants[key] || {};
+      if (pollutant.value == null || !Number.isFinite(Number(pollutant.value))) pollutant.value = Math.round(value * 10) / 10;
+      pollutant.unit = 'µg/m³';
+      pollutant.whoLimit ??= limit;
+      pollutant.ratio = Math.round((pollutant.value / limit) * 100) / 100;
+      pollutant.subIndex ??= null;
+      current.pollutants[key] = pollutant;
+    });
+    [['aod', 'aerosol_optical_depth'], ['dust', 'dust']].forEach(([key, field]) => {
+      const value = Number(now[field]);
+      if (Number.isFinite(value) && current.pollutants[key]?.value == null) current.pollutants[key].value = value;
+    });
+
+    const providerAqi = Number(now.us_aqi);
+    if (Number.isFinite(providerAqi)) {
+      current.providerUsAqi = providerAqi;
+      current.usAqi ??= providerAqi;
+      current.primaryPollutant ||= current.pollutants.pm25?.value != null ? 'PM2.5' : 'PM10';
+      const bands = [[50, 'Good', 'good'], [100, 'Moderate', 'moderate'],
+        [150, 'Unhealthy for Sensitive Groups', 'unhealthy-sensitive'], [200, 'Unhealthy', 'unhealthy'],
+        [300, 'Very Unhealthy', 'very-unhealthy'], [500, 'Hazardous', 'hazardous']];
+      const category = bands.find(([max]) => providerAqi <= max) || bands[bands.length - 1];
+      current.category = { label: category[1], code: category[2] };
+      if (current.liveAqi) current.liveAqi.fallbackAqi = providerAqi;
+    }
+    current.pollutantConcentrationSource = 'Open-Meteo modeled hourly concentrations; not CPCB station measurements';
+
+    const hourly = air.hourly || {};
+    const rows = (hourly.time || []).map((time, index) => {
+      const value = Number(hourly.us_aqi?.[index]);
+      if (!Number.isFinite(value)) return null;
+      const aqi = Math.max(0, Math.min(500, Math.round(value)));
+      const band = [[50, 'Good', 'good'], [100, 'Moderate', 'moderate'],
+        [150, 'Unhealthy for Sensitive Groups', 'unhealthy-sensitive'], [200, 'Unhealthy', 'unhealthy'],
+        [300, 'Very Unhealthy', 'very-unhealthy'], [500, 'Hazardous', 'hazardous']].find(([max]) => aqi <= max);
+      const timestamp = `${time}:00Z`;
+      return { timestamp, horizonHours: index + 1,
+        displayTime: new Date(timestamp).toLocaleString('en-IN', { timeZone: 'UTC', weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', hour12: false }) + ' UTC',
+        date: time.slice(0, 10), predictedAqi: aqi,
+        predictedPm25: Number.isFinite(Number(hourly.pm2_5?.[index])) ? Number(hourly.pm2_5[index]) : null,
+        lowerBound95: null, upperBound95: null, pm25LowerBound95: null, pm25UpperBound95: null,
+        aqiCategory: band[1], categoryClass: band[2], primaryDriver: 'Open-Meteo provider forecast', forecastSource: 'Open-Meteo Air Quality API' };
+    }).filter(Boolean).slice(0, 168);
+
+    const predictions = data.predictionsData;
+    if (predictions && predictions.modelStatus !== 'ready' && rows.length) {
+      const byDay = new Map();
+      rows.forEach(row => { if (!byDay.has(row.date)) byDay.set(row.date, []); byDay.get(row.date).push(row); });
+      const prior = new Map((predictions.dailySummary || []).map(day => [String(day.dateIso || day.dateStr || '').slice(0, 10), day]));
+      predictions.hourlyTrajectory = rows;
+      predictions.dailySummary = [...byDay.entries()].slice(0, 7).map(([date, dayRows], index) => {
+        const values = dayRows.map(row => row.predictedAqi);
+        const average = Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
+        const band = [[50, 'Good', 'good'], [100, 'Moderate', 'moderate'],
+          [150, 'Unhealthy for Sensitive Groups', 'unhealthy-sensitive'], [200, 'Unhealthy', 'unhealthy'],
+          [300, 'Very Unhealthy', 'very-unhealthy'], [500, 'Hazardous', 'hazardous']].find(([max]) => average <= max);
+        return { ...(prior.get(date) || {}), dayIndex: index + 1, dateIso: `${date}T12:00:00Z`, dateStr: date,
+          avgAqi: average, minAqi: Math.min(...values), maxAqi: Math.max(...values),
+          aqiCategory: band[1], categoryClass: band[2],
+          healthTip: 'AQI outlook supplied by Open-Meteo; this is not a city-specific ML prediction.',
+          forecastSource: 'Open-Meteo Air Quality API' };
+      });
+      predictions.modelStatus = 'api_fallback';
+      predictions.source = 'Open-Meteo Air Quality API';
+      predictions.forecastCoverage ||= {};
+      predictions.forecastCoverage.aqiDays = predictions.dailySummary.length;
+      predictions.forecastCoverage.aqiHourlyRecords = rows.length;
+      predictions.modelValidationMetrics = { ...(predictions.modelValidationMetrics || {}),
+        architecture: 'Provider AQI forecast (not ML)',
+        validationNote: 'Provider forecast; no local ML validation metrics are claimed.' };
+    }
+
+    updateHeroRibbon(data);
+    updateChemicalViews(data);
+    updateModelAndValidation(data);
+    renderAllCharts();
+  } catch (error) {
+    console.warn('Browser Open-Meteo air-quality fallback unavailable:', error.message);
   }
 }
 
