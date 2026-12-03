@@ -533,7 +533,7 @@ function updateHeroRibbon(data) {
   safeSet('valCloudCover', weather.cloudCoverPercent ?? '?');
   safeSet('valWeatherSourceStatus', 'Open-Meteo current weather');
 
-  const isIndia = /india/i.test(location.country || location.countryName || '');
+  const isIndia = /^(in|india)$/i.test(String(location.country || location.countryCode || location.countryName || '').trim());
   const liveAqi = current.liveAqi || {
     selectedSource: isIndia ? 'open_meteo' : 'open_meteo', searchMode: 'citywide',
     headlineAqi: isIndia ? (current.providerUsAqi ?? current.usAqi) : current.usAqi,
@@ -657,7 +657,7 @@ function updateChemicalViews(data) {
     const pol = chem.pollutants[s.key];
     if (!pol) return;
     const row = document.createElement('tr');
-    const isPrimary = chem.primaryPollutant.toUpperCase().includes(s.formula.toUpperCase());
+    const isPrimary = String(chem.primaryPollutant || '').toUpperCase().includes(s.formula.toUpperCase());
     row.innerHTML = `
       <td><strong>${s.name}</strong> ${isPrimary ? '<span class="badge-research">PRIMARY</span>' : ''}</td>
       <td><code>${s.formula}</code></td>
@@ -1313,7 +1313,7 @@ async function exportResearchDossierPdf() {
   const cardY = 36;
   const cardGap = 4;
   const cardWidth = (pageWidth - 30 - cardGap * 3) / 4;
-  const isIndiaReport = /india/i.test(location.country || '');
+  const isIndiaReport = /^(in|india)$/i.test(String(location.country || location.countryCode || '').trim());
   const reportLiveAqi = current.liveAqi || {};
   const aqiValueNow = isIndiaReport ? (reportLiveAqi.headlineAqi ?? current.indiaAqi ?? current.indiaIndicativeAqi) : current.usAqi;
   const reportAqiLabel = isIndiaReport
