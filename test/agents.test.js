@@ -90,6 +90,7 @@ function mockProvider(nowMs, { pastBias = 0 } = {}) {
     new Date(nowMs + 19800000 + d * 86400000).toISOString().slice(0, 10);
 
   const local = {
+    hourly: wx.hourly,
     timezone: 'Asia/Kolkata',
     utc_offset_seconds: 19800,
     current: {

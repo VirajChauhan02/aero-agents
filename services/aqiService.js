@@ -3,13 +3,47 @@
 import { calculateMedian, classifyIndianSearchMode, fetchIndiaCpcbStations, selectCpcbAqi } from './indiaAqiService.js';
 
 async function fetchWithRetry(url, attempts = 3) {
+  const proxyBase = process.env.OPEN_METEO_PROXY_URL?.trim();
+  const proxyToken = process.env.OPEN_METEO_PROXY_TOKEN?.trim();
+
+  const headers = {
+    'User-Agent': 'AirQualityWeather/1.0'
+  };
+
+  let timeoutMs = 10000;
+
+  if (proxyBase && proxyToken) {
+    const original = new URL(url);
+
+    const routes = {
+      'air-quality-api.open-meteo.com': '/air-quality',
+      'api.open-meteo.com': '/weather'
+    };
+
+    const route = routes[original.hostname];
+
+    if (route) {
+      const proxy = new URL(proxyBase);
+
+      if (proxy.protocol !== 'https:') {
+        throw new Error('Open-Meteo proxy requires HTTPS');
+      }
+
+      proxy.pathname = route;
+      proxy.search = original.search;
+
+      url = proxy.toString();
+      headers.Authorization = `Bearer ${proxyToken}`;
+      timeoutMs = 35000;
+    }
+  }
   let lastResponse;
   let lastError;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       lastResponse = await fetch(url, {
-        headers: { 'User-Agent': 'AirQualityWeather/1.0' },
-        signal: AbortSignal.timeout(10000),
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (lastResponse.ok || (lastResponse.status < 500 && lastResponse.status !== 429)) return lastResponse;
       lastError = new Error(`HTTP ${lastResponse.status}`);
@@ -39,7 +73,7 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
 
   // Current conditions + a 7-day outlook are sufficient for the live cards.
   // Keep this request compact so provider throttling does not stall the UI.
-  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
+  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&past_days=8&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
 
   try {
     const [aqiRes, wxRes] = await Promise.all([
