@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: aero-weather-api
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: INDIA_CITY_CATALOG
+        value: /app/ml/data/world-cities/india_selected_cities.csv

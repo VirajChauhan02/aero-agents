@@ -4,6 +4,12 @@
 // Ollama AI assistant dialogue, and automated academic PDF dossier compilation.
 // ==========================================================================
 
+const AERO_API_BASE = String(window.AERO_API_BASE || '').replace(/\/$/, '');
+const apiFetch = (input, init) => fetch(
+  typeof input === 'string' && input.startsWith('/api/') ? `${AERO_API_BASE}${input}` : input,
+  init,
+);
+
 let currentTelemetry = null;
 let currentLocation = { city: 'Delhi', name: 'Delhi', lat: 28.6139, lon: 77.2090 };
 let chartInstances = {};
@@ -185,7 +191,7 @@ function initEventListeners() {
       if (pollingInterval) clearInterval(pollingInterval);
       pollingInterval = setInterval(async () => {
         try {
-          const res = await fetch(`/api/ml/status?city=${encodeURIComponent(city)}`);
+          const res = await apiFetch(`/api/ml/status?city=${encodeURIComponent(city)}`);
           const data = await res.json();
           if (data.trainingFailed) {
             btnTrain.innerHTML = data.isTrained ? `<span>⚠</span> ${city} retrain failed` : '<span>⚠</span> Training failed';
@@ -225,7 +231,7 @@ function initEventListeners() {
       trainingRequested = true;
       btnTrain.innerHTML = '<span>⏳</span> Starting...';
       try {
-        const res = await fetch('/api/ml/train', {
+        const res = await apiFetch('/api/ml/train', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ city, lat: currentTelemetry?.meta?.coordinates?.lat, lon: currentTelemetry?.meta?.coordinates?.lon })
@@ -281,7 +287,7 @@ async function loadAnalysisData(params = {}, force = false) {
     if (params.featureCode) url += `featureCode=${encodeURIComponent(params.featureCode)}&`;
     if (force) url += 'force=true';
 
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     if (!res.ok) throw new Error(`Analysis Pipeline HTTP ${res.status}`);
     const data = await res.json();
 
@@ -314,7 +320,7 @@ async function loadLocationSuggestions(query) {
   const requestId = ++searchRequestId;
   const box = document.getElementById('searchSuggestions');
   try {
-    const response = await fetch(`/api/locations/search?q=${encodeURIComponent(query)}`);
+    const response = await apiFetch(`/api/locations/search?q=${encodeURIComponent(query)}`);
     const data = await response.json();
     if (requestId !== searchRequestId || document.getElementById('citySearchInput').value.trim() !== query) return;
     box.replaceChildren();
@@ -355,7 +361,7 @@ function chooseLocationResult(result) {
 async function performSearch(query) {
   const q = query.trim();
   try {
-    const response = await fetch(`/api/locations/search?q=${encodeURIComponent(q)}`);
+    const response = await apiFetch(`/api/locations/search?q=${encodeURIComponent(q)}`);
     const data = await response.json();
     if (!response.ok || !data.results?.length) throw new Error(data.error || `No places found for ${q}.`);
     chooseLocationResult(data.results[0]);
@@ -387,7 +393,7 @@ function detectUserLocation() {
 // Check Ollama Service
 async function checkOllamaStatus() {
   try {
-    const res = await fetch('/api/ollama/status');
+    const res = await apiFetch('/api/ollama/status');
     const data = await res.json();
     const badge = document.getElementById('chatEngineBadge');
     if (data.available && data.models.length > 0) {
@@ -1006,7 +1012,7 @@ async function sendChatMessage(promptText) {
   } : null;
 
   try {
-    const res = await fetch('/api/chat', {
+    const res = await apiFetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1436,7 +1442,7 @@ document.addEventListener('click', async event => {
       pm25: document.getElementById('obsPm25').value,
       source: document.getElementById('obsSource').value.trim(),
     };
-    const res = await fetch('/api/evaluation/observation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await apiFetch('/api/evaluation/observation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || 'Save failed');
     msg.textContent = 'Saved. Reloading...';

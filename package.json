@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
+    "build:vercel": "node scripts/build-vercel.mjs",
     "test": "node --test"
   },
   "keywords": [
