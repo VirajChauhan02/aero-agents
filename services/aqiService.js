@@ -13,6 +13,14 @@ async function fetchWithRetry(url, attempts = 3) {
       });
       if (lastResponse.ok || (lastResponse.status < 500 && lastResponse.status !== 429)) return lastResponse;
       lastError = new Error(`HTTP ${lastResponse.status}`);
+      if (lastResponse.status === 429) {
+        const retryAfter = Number(lastResponse.headers.get('retry-after'));
+        const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 15000)
+          : Math.min(2500 * (2 ** attempt), 10000);
+        if (attempt + 1 < attempts) await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
     } catch (error) {
       lastError = error;
     }
@@ -30,19 +38,18 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
   const aqiUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${roundLat}&longitude=${roundLon}&timezone=UTC&past_days=8&forecast_days=7&current=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,aerosol_optical_depth,dust,us_aqi,european_aqi&hourly=pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,aerosol_optical_depth,us_aqi`;
 
   // Open-Meteo Weather URL (Full 7-day hourly & daily weather forecast)
-  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=UTC&wind_speed_unit=kmh&past_days=8&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,shortwave_radiation,surface_pressure,wind_speed_10m,wind_direction_10m,boundary_layer_height,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,boundary_layer_height,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover,shortwave_radiation&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
-
-  // Daily max/min must follow the city's local calendar day, not the UTC day.
-  const localDailyUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&forecast_days=7&current=temperature_2m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
+  // A single local-time weather request supplies current, hourly and daily
+  // values. Separate detailed + compact calls were triggering Open-Meteo 429s
+  // on the shared Render egress IP and left the dashboard with empty weather.
+  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${roundLat}&longitude=${roundLon}&timezone=auto&wind_speed_unit=kmh&past_days=8&forecast_days=7&current=temperature_2m,relative_humidity_2m,precipitation,cloud_cover,shortwave_radiation,surface_pressure,wind_speed_10m,wind_direction_10m,boundary_layer_height,weather_code&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,boundary_layer_height,surface_pressure,weather_code,precipitation,precipitation_probability,cloud_cover,shortwave_radiation&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max`;
 
   try {
-    const [aqiRes, wxRes, localRes] = await Promise.all([
+    const [aqiRes, wxRes] = await Promise.all([
       fetchWithRetry(aqiUrl),
       fetchWithRetry(weatherUrl).catch(error => {
         console.warn(`Open-Meteo detailed weather request failed: ${error.message}`);
         return null;
-      }),
-      fetchWithRetry(localDailyUrl, 2).catch(() => null)
+      })
     ]);
 
     if (!aqiRes.ok) throw new Error(`AQI API HTTP ${aqiRes.status}`);
@@ -55,21 +62,7 @@ export async function fetchAtmosphericChemistry(lat, lon, country = '', selectio
       console.warn(`Open-Meteo detailed weather request returned HTTP ${wxRes.status}`);
     }
 
-    let localDaily = null;
-    if (localRes && localRes.ok) localDaily = await localRes.json();
-    // Merge the compact response even when the hourly response is only partial.
-    // Open-Meteo can return a successful response with selected current fields
-    // missing; keep those fields and the local-day forecast when available.
-    if (localDaily) {
-      wxData ||= { current: {}, hourly: {}, daily: {} };
-      wxData.current ||= {};
-      for (const [key, value] of Object.entries(localDaily.current || {})) {
-        if (wxData.current[key] == null && value != null) wxData.current[key] = value;
-      }
-      wxData.hourly ||= {};
-      if (!wxData.daily?.time?.length && localDaily.daily?.time?.length) wxData.daily = localDaily.daily;
-    }
-    const processed = processAtmosphericData(aqiData, wxData, localDaily);
+    const processed = processAtmosphericData(aqiData, wxData, wxData);
     // Prefer a valid fresh CPCB station overall AQI for the live India headline.
     // Keep the Open-Meteo calculation separately as a fallback/model estimate.
     const isIndia = /^(in|india)$/i.test(String(country || '').trim());
